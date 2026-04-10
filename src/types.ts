@@ -39,4 +39,4 @@ export interface SessionData {
 
 export type Platform = 'darwin' | 'win32' | 'linux';
 
-export type TerminalApp = 'Warp' | 'iTerm' | 'Terminal' | 'WindowsTerminal' | 'VSCode' | 'cmd';
+export type TerminalApp = 'Warp' | 'iTerm' | 'Ghostty' | 'Terminal' | 'WindowsTerminal' | 'VSCode' | 'cmd';

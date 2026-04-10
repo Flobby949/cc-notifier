@@ -18,6 +18,8 @@ export function getTerminalApp(): TerminalApp {
       return 'Warp';
     } else if (termProgram.includes('iTerm')) {
       return 'iTerm';
+    } else if (termProgram.toLowerCase().includes('ghostty')) {
+      return 'Ghostty';
     }
     return 'Terminal';
   } else if (platform === 'win32') {
@@ -38,6 +40,7 @@ export function getTerminalApp(): TerminalApp {
 export const macOSBundleIds: Record<string, string> = {
   'Warp': 'dev.warp.Warp-Stable',
   'iTerm': 'com.googlecode.iterm2',
+  'Ghostty': 'com.mitchellh.ghostty',
   'Terminal': 'com.apple.Terminal'
 };
 
