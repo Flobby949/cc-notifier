@@ -46,6 +46,17 @@ export const macOSBundleIds: Record<string, string> = {
 
 /**
  * 激活 Windows 终端窗口
+ *
+ * Windows enforces a foreground lock: background processes calling
+ * SetForegroundWindow only flash the taskbar icon instead of actually
+ * bringing the window to front.  We use an external .ps1 script that
+ * simulates an Alt keypress before calling SetForegroundWindow — the
+ * OS allows a process that just received keyboard input to claim the
+ * foreground, which lifts the restriction.
+ *
+ * Inline PowerShell via -Command is avoided because the C# Add-Type
+ * here-string and nested double quotes break across the multiple
+ * escaping layers (JS → cmd.exe → powershell).
  */
 export function activateWindowsTerminal(terminalApp: TerminalApp): void {
   if (platform !== 'win32') return;
@@ -64,12 +75,15 @@ export function activateWindowsTerminal(terminalApp: TerminalApp): void {
         return;
     }
 
-    const script = `
-      Add-Type -AssemblyName Microsoft.VisualBasic
-      $proc = Get-Process -Name ${processName} -ErrorAction SilentlyContinue | Select-Object -First 1
-      if ($proc) { [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id) }
-    `;
-    execSync(`powershell -Command "${script.replace(/\n/g, ' ')}"`, { stdio: 'ignore', timeout: 5000 });
+    const os = require('os');
+    const path = require('path');
+    const scriptDir = path.join(os.homedir(), '.claude', 'cc-notifier', 'scripts');
+    const scriptPath = path.join(scriptDir, 'activate-window.ps1');
+
+    execSync(
+      `powershell -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" ${processName}`,
+      { stdio: 'ignore', timeout: 5000 }
+    );
   } catch (error) {
     // 激活失败不影响主流程
   }
