@@ -1,3 +1,5 @@
+
+
 # Claude Code Notifier
 
 为 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 提供任务完成通知的轻量级扩展工具，支持跨平台桌面通知与多平台 Webhook 推送，让你在专注其他工作时也不会错过 Claude 的长任务结果。
@@ -340,7 +342,7 @@ ccntf config reset --force
 | `ccntf config`             | 查看当前配置                 |
 | `ccntf config edit`        | 进入交互式配置模式           |
 | `ccntf config set <k> <v>` | 直接设置配置值               |
-| `ccntf config reset`       | 重置为默认配置               |
+| `ccntf config reset --force` | 重置为默认配置           |
 | `ccntf init`               | 初始化配置文件               |
 | `ccntf hooks show`         | 查看 Hooks 配置              |
 | `ccntf hooks install`      | 安装 / 更新 Hooks            |
