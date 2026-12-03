@@ -2,10 +2,10 @@
  * 系统通知模块（跨平台）
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import notifier from 'node-notifier';
 import { SessionData } from '../types';
-import { platform, getTerminalApp, macOSBundleIds, activateWindowsTerminal } from './terminal';
+import { platform, getTerminalApp, getMacOSTerminalBundleId, activateWindowsTerminal } from './terminal';
 
 /**
  * 发送系统通知（跨平台入口）
@@ -31,17 +31,24 @@ export function sendSystemNotification(session: SessionData, customTitle?: strin
  */
 function sendMacOSNotification(title: string, message: string, isError: boolean): void {
   const sound = isError ? 'Basso' : 'Glass';
-  const terminalApp = getTerminalApp();
-  const bundleId = macOSBundleIds[terminalApp] || 'com.apple.Terminal';
+  const bundleId = getMacOSTerminalBundleId();
 
   try {
-    const command = `terminal-notifier -title "${title}" -message "${message}" -sound "${sound}" -activate "${bundleId}"`;
-    execSync(command);
+    execFileSync('terminal-notifier', [
+      '-title', title,
+      '-message', message,
+      '-sound', sound,
+      '-activate', bundleId
+    ]);
   } catch (error) {
     // 回退到原生通知
     try {
-      const fallbackCommand = `osascript -e 'display notification "${message}" with title "${title}" sound name "${sound}"'`;
-      execSync(fallbackCommand);
+      const escapedMsg = message.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const escapedTitle = title.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      execFileSync('osascript', [
+        '-e',
+        `display notification "${escapedMsg}" with title "${escapedTitle}" sound name "${sound}"`
+      ]);
     } catch (fallbackError) {
       console.error('macOS 通知发送失败:', fallbackError);
     }
