@@ -48,6 +48,268 @@ const NON_APP_TERM_PROGRAMS = new Set(['tmux', 'screen', 'dumb']);
 
 let cachedMacOSBundleId: string | null = null;
 
+interface CommandStep {
+  bin: string;
+  args: string[];
+}
+
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * 解析可执行文件的绝对路径（确保 terminal-notifier -execute 在精简 PATH 下也能找到）
+ */
+function resolveBinaryPath(name: string, extraDirs: string[] = []): string | null {
+  const dirs = [
+    ...extraDirs.filter(Boolean),
+    ...(process.env.PATH ? process.env.PATH.split(path.delimiter) : []),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin'
+  ];
+
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    const fullPath = path.join(dir, name);
+    try {
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+        return fullPath;
+      }
+    } catch {
+      // 忽略权限错误
+    }
+  }
+  return null;
+}
+
+/**
+ * 沿父进程树向上查找当前会话绑定的控制终端 tty（用于 Terminal.app 定位 tab）
+ */
+function detectCurrentTty(): string | null {
+  try {
+    const output = execFileSync('ps', ['-axo', 'pid=,ppid=,tty='], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+
+    const procMap = new Map<number, { ppid: number; tty: string }>();
+    for (const line of output.split('\n')) {
+      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)/);
+      if (match) {
+        procMap.set(parseInt(match[1], 10), {
+          ppid: parseInt(match[2], 10),
+          tty: match[3].trim()
+        });
+      }
+    }
+
+    let pid = process.pid;
+    const visited = new Set<number>();
+    for (let depth = 0; depth < 25 && pid > 1 && !visited.has(pid); depth++) {
+      visited.add(pid);
+      const info = procMap.get(pid);
+      if (!info) break;
+      if (info.tty && info.tty !== '??' && info.tty !== '?') {
+        return info.tty.startsWith('/dev/') ? info.tty : `/dev/${info.tty}`;
+      }
+      pid = info.ppid;
+    }
+  } catch {
+    // 忽略失败
+  }
+  return null;
+}
+
+/**
+ * 查询 Rex 当前 block 所属的 window_id（Tab）和 owner（GUI 客户端）
+ */
+function resolveRexBlockMeta(
+  rexBin: string,
+  serverArgs: string[],
+  rexSession: string | undefined,
+  rexBlock: string
+): { windowId?: string; owner?: string } {
+  try {
+    const args = [...serverArgs, 'block', 'ls', ...(rexSession ? ['-s', rexSession] : []), '--json'];
+    const output = execFileSync(rexBin, args, {
+      encoding: 'utf-8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const parsed = JSON.parse(output);
+    const blocks: Array<{ block_id?: string; window_id?: string; owner?: string }> =
+      Array.isArray(parsed?.blocks) ? parsed.blocks : [];
+    const target = blocks.find(b => b.block_id === rexBlock);
+    if (target) {
+      return {
+        windowId: target.window_id || undefined,
+        owner: target.owner || undefined
+      };
+    }
+  } catch {
+    // 查询失败时退化为仅按 session_id / block 聚焦
+  }
+  return {};
+}
+
+/**
+ * 收集 macOS 当前终端精确聚焦到具体 Tab / 分屏 Pane 所需的命令序列
+ * 支持：Rex、iTerm2、WezTerm、Kitty、Terminal.app，以及嵌套在其中的 tmux
+ */
+function getMacOSTabFocusCommands(): CommandStep[] {
+  if (platform !== 'darwin') return [];
+
+  const steps: CommandStep[] = [];
+
+  // 1. Rex（支持跨 Session、跨 Tab/Window、跨分屏 Block 精确定位）
+  const rexSession = process.env.REX_SESSION?.trim();
+  const rexBlock = process.env.REX_BLOCK?.trim();
+  if (rexSession || rexBlock) {
+    const rexBin = resolveBinaryPath('rex', process.env.REX_BIN_DIR ? [process.env.REX_BIN_DIR] : []);
+    if (rexBin) {
+      const serverArgs = process.env.REX_SERVER ? ['-S', process.env.REX_SERVER] : [];
+      const meta = rexBlock ? resolveRexBlockMeta(rexBin, serverArgs, rexSession, rexBlock) : {};
+      const clientArgs = meta.owner ? ['-C', meta.owner] : [];
+
+      if (rexSession) {
+        const selectArgs = [...serverArgs, ...clientArgs, 'do', 'session.select', `session_id=${rexSession}`];
+        if (meta.windowId) {
+          selectArgs.push(`window_id=${meta.windowId}`);
+        }
+        steps.push({ bin: rexBin, args: selectArgs });
+      }
+      if (rexBlock) {
+        steps.push({
+          bin: rexBin,
+          args: [...serverArgs, 'focus', ...(rexSession ? ['-s', rexSession] : []), rexBlock]
+        });
+      }
+    }
+  } else if (process.env.ITERM_SESSION_ID) {
+    // 2. iTerm2（通过 ITERM_SESSION_ID 的 unique ID 精确选中窗口/Tab/分屏）
+    const rawId = process.env.ITERM_SESSION_ID.trim();
+    const uniqueId = rawId.includes(':') ? rawId.split(':').pop() || rawId : rawId;
+    if (uniqueId) {
+      steps.push({
+        bin: '/usr/bin/osascript',
+        args: [
+          '-e', 'on run argv',
+          '-e', 'set targetId to item 1 of argv',
+          '-e', 'tell application "iTerm2"',
+          '-e', 'repeat with w in windows',
+          '-e', 'repeat with t in tabs of w',
+          '-e', 'repeat with s in sessions of t',
+          '-e', 'if unique ID of s is targetId then',
+          '-e', 'select t',
+          '-e', 'select s',
+          '-e', 'set index of w to 1',
+          '-e', 'activate',
+          '-e', 'return',
+          '-e', 'end if',
+          '-e', 'end repeat',
+          '-e', 'end repeat',
+          '-e', 'end repeat',
+          '-e', 'end tell',
+          '-e', 'end run',
+          uniqueId
+        ]
+      });
+    }
+  } else if (process.env.WEZTERM_PANE) {
+    // 3. WezTerm（通过 WEZTERM_PANE 激活对应 Tab/分屏）
+    const weztermBin = resolveBinaryPath('wezterm', ['/Applications/WezTerm.app/Contents/MacOS']);
+    if (weztermBin) {
+      const paneId = process.env.WEZTERM_PANE.trim();
+      const sock = process.env.WEZTERM_UNIX_SOCKET?.trim();
+      if (sock) {
+        steps.push({
+          bin: '/usr/bin/env',
+          args: [`WEZTERM_UNIX_SOCKET=${sock}`, weztermBin, 'cli', 'activate-pane', '--pane-id', paneId]
+        });
+      } else {
+        steps.push({
+          bin: weztermBin,
+          args: ['cli', 'activate-pane', '--pane-id', paneId]
+        });
+      }
+    }
+  } else if (process.env.KITTY_WINDOW_ID && process.env.KITTY_LISTEN_ON) {
+    // 4. Kitty（开启 remote control 时可精确聚焦到具体 Tab/分屏）
+    const kittyBin = resolveBinaryPath('kitty', ['/Applications/kitty.app/Contents/MacOS']);
+    if (kittyBin) {
+      steps.push({
+        bin: kittyBin,
+        args: [
+          '@',
+          '--to', process.env.KITTY_LISTEN_ON.trim(),
+          'focus-window',
+          '--match', `id:${process.env.KITTY_WINDOW_ID.trim()}`
+        ]
+      });
+    }
+  } else if (process.env.TERM_PROGRAM === 'Apple_Terminal') {
+    // 5. macOS 原生 Terminal.app（按 tty 定位对应窗口和 Tab）
+    const ttyPath = detectCurrentTty();
+    if (ttyPath) {
+      steps.push({
+        bin: '/usr/bin/osascript',
+        args: [
+          '-e', 'on run argv',
+          '-e', 'set targetTty to item 1 of argv',
+          '-e', 'tell application "Terminal"',
+          '-e', 'repeat with w in windows',
+          '-e', 'repeat with t in tabs of w',
+          '-e', 'if tty of t is targetTty then',
+          '-e', 'set selected of t to true',
+          '-e', 'set index of w to 1',
+          '-e', 'activate',
+          '-e', 'return',
+          '-e', 'end if',
+          '-e', 'end repeat',
+          '-e', 'end repeat',
+          '-e', 'end tell',
+          '-e', 'end run',
+          ttyPath
+        ]
+      });
+    }
+  }
+
+  // 6. tmux（可叠加在任意外层终端之上，同时切换 tmux 内的 session/window/pane）
+  const tmuxEnv = process.env.TMUX?.trim();
+  const tmuxPane = process.env.TMUX_PANE?.trim();
+  if (tmuxEnv && tmuxPane) {
+    const tmuxBin = resolveBinaryPath('tmux');
+    const tmuxSocket = tmuxEnv.split(',')[0];
+    if (tmuxBin && tmuxSocket) {
+      steps.push(
+        { bin: tmuxBin, args: ['-S', tmuxSocket, 'switch-client', '-t', tmuxPane] },
+        { bin: tmuxBin, args: ['-S', tmuxSocket, 'select-window', '-t', tmuxPane] },
+        { bin: tmuxBin, args: ['-S', tmuxSocket, 'select-pane', '-t', tmuxPane] }
+      );
+    }
+  }
+
+  return steps;
+}
+
+/**
+ * 生成用于 terminal-notifier -execute 的精确 Tab/Pane 聚焦命令（不支持时返回 null）
+ */
+export function getMacOSFocusCommand(): string | null {
+  const steps = getMacOSTabFocusCommands();
+  if (steps.length === 0) return null;
+
+  return steps
+    .map(step => [step.bin, ...step.args].map(shellQuote).join(' '))
+    .join('; ');
+}
+
 function extractPlistField(plistPath: string, key: string): string | null {
   try {
     const value = execFileSync('plutil', ['-extract', key, 'raw', plistPath], {
@@ -318,7 +580,7 @@ export function activateWindowsTerminal(terminalApp: TerminalApp): void {
 }
 
 /**
- * 激活 macOS 终端窗口
+ * 激活 macOS 终端窗口（并尽可能精确定位到对应 Tab / 分屏 Pane）
  */
 export function activateMacOSTerminal(terminalApp?: TerminalApp): void {
   if (platform !== 'darwin') return;
@@ -331,6 +593,14 @@ export function activateMacOSTerminal(terminalApp?: TerminalApp): void {
     execFileSync('open', ['-b', bundleId], { stdio: 'ignore', timeout: 5000 });
   } catch (error) {
     // 激活失败不影响主流程
+  }
+
+  for (const step of getMacOSTabFocusCommands()) {
+    try {
+      execFileSync(step.bin, step.args, { stdio: 'ignore', timeout: 3000 });
+    } catch {
+      // 单步聚焦失败不影响后续步骤或主流程
+    }
   }
 }
 

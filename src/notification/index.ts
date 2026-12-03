@@ -4,4 +4,10 @@
 
 export { sendSystemNotification } from './system';
 export { speakNotification } from './voice';
-export { getTerminalApp, getMacOSTerminalBundleId, activateTerminalWindow, platform } from './terminal';
+export {
+  getTerminalApp,
+  getMacOSTerminalBundleId,
+  getMacOSFocusCommand,
+  activateTerminalWindow,
+  platform
+} from './terminal';

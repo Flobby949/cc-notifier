@@ -5,7 +5,13 @@
 import { execFileSync } from 'child_process';
 import notifier from 'node-notifier';
 import { SessionData } from '../types';
-import { platform, getTerminalApp, getMacOSTerminalBundleId, activateWindowsTerminal } from './terminal';
+import {
+  platform,
+  getTerminalApp,
+  getMacOSTerminalBundleId,
+  getMacOSFocusCommand,
+  activateWindowsTerminal
+} from './terminal';
 
 /**
  * 发送系统通知（跨平台入口）
@@ -32,14 +38,19 @@ export function sendSystemNotification(session: SessionData, customTitle?: strin
 function sendMacOSNotification(title: string, message: string, isError: boolean): void {
   const sound = isError ? 'Basso' : 'Glass';
   const bundleId = getMacOSTerminalBundleId();
+  const focusCommand = getMacOSFocusCommand();
 
   try {
-    execFileSync('terminal-notifier', [
+    const args = [
       '-title', title,
       '-message', message,
       '-sound', sound,
       '-activate', bundleId
-    ]);
+    ];
+    if (focusCommand) {
+      args.push('-execute', focusCommand);
+    }
+    execFileSync('terminal-notifier', args);
   } catch (error) {
     // 回退到原生通知
     try {
